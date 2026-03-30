@@ -1,3 +1,8 @@
+# ETL pipeline for the Northwind dataset.
+# Extracts data from PostgreSQL OLTP, transforms it into star schema,
+# and loads it into a Data Warehouse (PostgreSQL DW)
+# Orchestrated with Apache Airflow
+
 import pandas as pd
 import psycopg2
 from sqlalchemy import create_engine
@@ -5,6 +10,8 @@ from airflow import DAG
 from airflow.providers.standard.operators.python import PythonOperator
 from datetime import datetime, timedelta
 
+# Extract all soruce tables from the OLTP database
+# Data is serialized to JSON and passed between tasks via Airflow XCom
 def extract(**kwargs):
     engine = create_engine('postgresql://user_northwind:password_northwind@northwind-oltp:5432/northwind_oltp')
 
@@ -24,6 +31,7 @@ def extract(**kwargs):
     kwargs['ti'].xcom_push(key = "employees", value = df_employees.to_json())
     kwargs['ti'].xcom_push(key = "shippers", value = df_shippers.to_json())
 
+
 def transform_dim_customer(**kwargs):
     df_customers = pd.read_json(kwargs['ti'].xcom_pull(key = "customers", task_ids = 'extract'))
     
@@ -31,6 +39,8 @@ def transform_dim_customer(**kwargs):
 
     kwargs['ti'].xcom_push(key = "dim_customer", value = df_dim_customer.to_json())
 
+# Products and categories are joined to enrich the product dimension
+# with category_name, avoiding the need for a separate dim_category
 def transform_dim_product(**kwargs):
     df_products = pd.read_json(kwargs['ti'].xcom_pull(key = "products", task_ids = 'extract'))
     df_categories = pd.read_json(kwargs['ti'].xcom_pull(key = "categories", task_ids = 'extract'))
@@ -54,6 +64,8 @@ def transform_dim_shipper(**kwargs):
 
     kwargs['ti'].xcom_push(key = "dim_shipper", value = df_dim_shipper.to_json())
 
+# Address dimension is derived from orders (ship_* columns)
+# drop_duplicates ensures one row per unique shipping address
 def transform_dim_address(**kwargs):
     df_orders = pd.read_json(kwargs['ti'].xcom_pull(key = "orders", task_ids = 'extract'))
 
@@ -62,6 +74,8 @@ def transform_dim_address(**kwargs):
 
     kwargs['ti'].xcom_push(key = "dim_address", value = df_dim_address.to_json())
 
+# Date dimension covers all dates from order_date, required_date and shipped_date
+# Enriched with year, quarter, month, day and weekday attributes
 def transform_dim_date(**kwargs):
     df_orders = pd.read_json(kwargs['ti'].xcom_pull(key = "orders", task_ids = 'extract'))
 
@@ -85,6 +99,9 @@ def transform_dim_date(**kwargs):
 
     kwargs['ti'].xcom_push(key= "dim_date", value = df_dim_date.to_json())
 
+# All DW tables are truncated before each load
+# RESTART IDENTITY resets surrogate keys (serial) to 1
+# Sentinel row (-1) inserted into dim_date to handle orders with no shipped_date
 def truncate_dw_tables(**kwargs):
     conn = psycopg2.connect(
         host="northwind_dw",
@@ -95,7 +112,6 @@ def truncate_dw_tables(**kwargs):
     )
     cursor = conn.cursor()
 
-    # fact najpierw (FK do dim), potem dimy z RESTART IDENTITY CASCADE
     cursor.execute("TRUNCATE TABLE fact_orders RESTART IDENTITY CASCADE")
     cursor.execute("""
         TRUNCATE TABLE
@@ -292,12 +308,14 @@ def load_dim_date(**kwargs):
     cursor.close()
     conn.close()
 
+# Builds the fact table by joining orders with order_details
+# then resolving all foreign keys from the DW dimension tables
+# drop_duplicates on dim reads prevents cartesian product if duplicates exist
 def transform_fact_orders(**kwargs):
     df_orders = pd.read_json(kwargs['ti'].xcom_pull(key = "orders", task_ids = "extract"))
     df_order_details = pd.read_json(kwargs['ti'].xcom_pull(key = "order_details", task_ids = "extract"))
 
     engine = create_engine('postgresql://user_northwind:password_northwind@northwind_dw:5432/northwind_dw')
-    # drop_duplicates jako dodatkowe zabezpieczenie przed iloczynem kartezjańskim
     df_dim_customer = pd.read_sql("SELECT customer_id, customer_key FROM dim_customer", engine).drop_duplicates(subset=['customer_id'])
     df_dim_product = pd.read_sql("SELECT product_id, product_key FROM dim_product", engine).drop_duplicates(subset=['product_id'])
     df_dim_employee = pd.read_sql("SELECT employee_id, employee_key FROM dim_employee", engine).drop_duplicates(subset=['employee_id'])
@@ -345,6 +363,8 @@ def transform_fact_orders(**kwargs):
 
     kwargs['ti'].xcom_push(key = "fact_orders", value = df_fact_orders.to_json())
 
+# Explicit casting from numpy types to Python native types
+# required by psycopg2 for correct SQL parameter binding
 def load_fact_orders(**kwargs):
     df_fact_orders = pd.read_json(kwargs['ti'].xcom_pull(key = "fact_orders", task_ids = "transform_fact_orders"))
 
@@ -388,6 +408,8 @@ default_args = {
     'retry_delay': timedelta(minutes=5)
 }
 
+# DAG runs daily but catchup is disabled — only the latest run is triggered
+# truncate_dw_tables runs in parallel with transforms, before any load task
 with DAG(
     dag_id = 'northwind_etl',
     default_args = default_args,
@@ -486,7 +508,6 @@ with DAG(
         task_truncate_dw
     ]
 
-    # Każdy load czeka na: (1) gotowe dane z transformu, (2) wyczyszczone tabele
     [task_transform_dim_customer, task_truncate_dw] >> task_load_dim_customer
     [task_transform_dim_product,  task_truncate_dw] >> task_load_dim_product
     [task_transform_dim_employee, task_truncate_dw] >> task_load_dim_employee
